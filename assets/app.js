@@ -59,6 +59,10 @@ function gripEl(name){return el('button',{class:'grip',type:'button',role:'slide
 /* video comparison: both sides live in one stacked H.264 file, so they are frame-locked by construction */
 function clipById(id){return D.clips.filter(function(c){return c.id===id})[0]}
 var players=[];
+/* zoom after the reveal: shared by the hero and the gallery cards. No zoom with reduced motion or on narrow screens (the hero's rule),
+   and only one card zooms at a time. */
+var NARROW=matchMedia('(max-width:800px)'),ZOOMING=null;
+function easeIO(k){k=Math.min(1,Math.max(0,k));return k<.5?4*k*k*k:1-Math.pow(-2*k+2,3)/2}
 function makeVideoCompare(host){
   var c=clipById(host.getAttribute('data-clip')),w=c.w,h=c.h,src=BASE+(c.src||'media/video/'+c.id+'.mp4'),poster=BASE+(c.poster||'media/poster/'+c.id+'.webp');
   var desc=host.getAttribute('data-desc'),hero=host.classList.contains('hero-view');
@@ -70,11 +74,12 @@ function makeVideoCompare(host){
      canvas inside carries the exact inverse transform. Moving the divider changes only transforms (window, canvas, line rail, handle rail),
      so the motion and dragging never repaint or re-lay out anything, and the canvases are redrawn only on new video frames.
      The split value is the line's position at mid-height, where the handle sits. The method labels stay in the bottom corners. */
-  var outC=null,octx=null,TAN=.36,SK=(Math.atan(TAN)*180/Math.PI).toFixed(3),outw,lineR,gripR;
+  var outC=null,octx=null,TAN=.36,SK=(Math.atan(TAN)*180/Math.PI).toFixed(3),outw,lineR,gripR,zl;
   function heroTf(p){var a=p.toFixed(3);return [ 'translateX('+(p/2).toFixed(3)+'%) skewX(-'+SK+'deg)','skewX('+SK+'deg) translateX('+(-p).toFixed(3)+'%)','translateX('+a+'%) skewX(-'+SK+'deg)','translateX('+a+'%)']}
   if(hero){outC=el('canvas',{width:w,height:h,'aria-hidden':'true'});octx=outC.getContext('2d',{alpha:false});
     outw=el('div',{class:'outw'},[outC]);lineR=el('div',{class:'rail ln'},[marks[2]]);gripR=el('div',{class:'rail gr'},[marks[3]]);
-    stage=el('div',{class:'stage hero-stage'},[canvas,outw,video,lineR,gripR,el('div',{class:'htags'},marks.slice(0,2))]);
+    zl=el('div',{class:'zl'},[canvas,outw]);
+    stage=el('div',{class:'stage hero-stage'},[zl,video,lineR,gripR,el('div',{class:'htags'},marks.slice(0,2))]);
     var movers=[outw,outC,lineR,gripR]}
   else stage=el('div',{class:'stage',style:'--ar:'+(w/h).toFixed(4)},[canvas,video].concat(marks));
   var img=new Image(),posterReady=false,usePoster=true,userPaused=false,userPlay=false,failed=false,loaded=false;
@@ -131,7 +136,12 @@ function makeVideoCompare(host){
      right edge (whole frame = input), holds, snaps off the left edge (whole frame = ReLoopVSR), holds, and snaps back to 3% for the
      next clip (ease-in-out quart). The canvases are redrawn only when the shown source frame changes, so the hold costs no uploads.
      A drag, key press or keyboard focus holds the divider; 6 s after the last touch it glides back onto the schedule. Pausing the
-     clip (off screen, hidden tab, Pause button) stops it. */
+     clip (off screen, hidden tab, Pause button) stops it.
+     Zoom: while the whole frame shows ReLoopVSR (freeze 1.4 to 2.25 s), the player slows to ZR so that 0.85 s of the held frame lasts
+     3.9 s, and the canvases scale about the clip's focus point (clip.focus[k] = [cx, cy, scale] in frame coordinates, picked offline
+     where the output gains the most fine detail over the input, in the unobstructed right part of the frame): 0.2 s rest, 0.9 s in,
+     1.9 s hold, 0.9 s out (ease-in-out cubic). The held frame repeats, so the slower rate changes nothing on screen. A press, drag, key
+     press or pause drops the zoom at once and skips it for that freeze; a focus point outside the cover crop skips it too. */
   var PF=[103,111,72,150,90],RP=[1,1,2,1,1],HF=78,L=-13,R=113,A=3,B=97,KF=[[0,A],[.3,R],[1.05,R],[1.4,L],[2.25,L],[2.55,A],[2.6,A]],lastId=-1;
   /* output-frame start of each clip and the loop length (frames) */
   var ST=[0],NT;for(var q=0;q<PF.length;q++)ST.push(ST[q]+PF[q]+HF);NT=ST[PF.length];
@@ -144,19 +154,57 @@ function makeVideoCompare(host){
   var sweep={sync:function(){}};
   function heroFrame(md){var mt=md?md.mediaTime:video.currentTime,id=srcId(mt);if(id!==lastId&&drawHero())lastId=id;sweep.sync()}
   if(hero){var raf=0,holdUntil=0,holding=false,glide=null,MOB=matchMedia('(max-width:800px)');
-    var frame=function(now){raf=0;if(video.paused||REDUCED.matches||MOB.matches)return;raf=requestAnimationFrame(frame);
+    var ZF=c.focus,Z0=KF[3][0],Z1=KF[4][0],ZR=(Z1-Z0)/3.9,zon=false,zskip=false;
+    var zoomOff=function(){if(video.playbackRate!==1)video.playbackRate=1;if(zon){zon=false;zl.style.transform='';zl.style.willChange=''}};
+    var zoomAt=function(t){var T=NT/30;t=((t%T)+T)%T;var k=clipAt(t*30),f=t-(ST[k]+PF[k])/30-Z0;
+      if(!ZF||f<0||f>=Z1-Z0){zskip=false;zoomOff();return}if(zskip){zoomOff();return}
+      var q=ZF[k],fx=(q[0]*w-crop.x)/crop.w,fy=(q[1]*h-crop.y)/crop.h;
+      if(fx<.08||fx>.92||fy<.08||fy>.92){zskip=true;zoomOff();return}
+      if(video.playbackRate!==ZR)video.playbackRate=ZR;
+      var e=f/ZR,a=e<.2?0:e<1.1?easeIO((e-.2)/.9):e<3?1:1-easeIO((e-3)/.9);
+      if(!zon){zon=true;zl.style.willChange='transform';zl.style.transformOrigin=(fx*100).toFixed(2)+'% '+(fy*100).toFixed(2)+'%'}
+      zl.style.transform=a>0?'scale('+(1+(q[2]-1)*a).toFixed(4)+')':''};
+    var frame=function(now){raf=0;if(video.paused||REDUCED.matches||MOB.matches){zoomOff();return}raf=requestAnimationFrame(frame);
       if(document.activeElement===grip){holding=true;holdUntil=now+6000}
-      if(holding){if(now<holdUntil)return;holding=false;glide={from:slider.get(),t0:now}}
+      if(holding){zskip=true;zoomOff();if(now<holdUntil)return;holding=false;glide={from:slider.get(),t0:now}}
       /* the media clock (currentTime) stops while the video stalls, so a stall freezes the divider too */
       var p=sched(video.currentTime);
       if(glide){var k=(now-glide.t0)/700;if(k>=1)glide=null;else p=glide.from+(p-glide.from)*ss(k)}
-      if(Math.abs(p-slider.get())>.001)slider.quiet(p)};
-    var hold=function(){holding=true;glide=null;holdUntil=performance.now()+6000};
+      if(Math.abs(p-slider.get())>.001)slider.quiet(p);
+      zoomAt(video.currentTime)};
+    var hold=function(){holding=true;glide=null;holdUntil=performance.now()+6000;zskip=true;zoomOff()};
+    video.addEventListener('pause',function(){zskip=true;zoomOff()});
     sweep={sync:function(){if(!raf)raf=requestAnimationFrame(frame)}};
     video.addEventListener('seeked',function(){lastId=-1;sweep.sync()});
     stage.addEventListener('pointerdown',hold);stage.addEventListener('pointermove',function(e){if(e.buttons)hold()});
     grip.addEventListener('keydown',hold);grip.addEventListener('blur',hold);
     grip.addEventListener('focus',function(){hold();slider.set(slider.get())})}
+  /* gallery cards have no automatic sweep, so the zoom runs on a gentle timer of playing time: first 3 s after the card starts,
+     then every 14 s. The canvas scales about a fixed origin so that clip.focus (a window of 1/scale of the frame, picked offline where
+     its ReLoopVSR half gains the most fine detail over the input, 25th percentile over the clip's frames, checked by eye) fills the card, and the divider glides to the
+     window's centre, so the input and ReLoopVSR halves of the region sit side by side: 0.9 s in, 1.8 s hold while the clip plays,
+     0.9 s out, then the divider returns. Labels and divider stay unscaled. A press, key or focus snaps back at once; a hovering mouse
+     eases it out within 0.3 s and keeps it from starting. */
+  if(!hero&&c.focus){(function(){
+    var F=c.focus,S=F[2],O=function(v){return Math.min(100,Math.max(0,(v-.5/S)/(1-1/S)*100))},ox=O(F[0]),oy=O(F[1]),IN=900,HOLD=1800,OUT=900,GAP=14000;
+    var raf=0,last=0,played=0,next=3000,t0=-1,p0=50,cur=0,exit=null,hover=false,me={};
+    function apply(k){cur=k;var s=1+(S-1)*k,u=p0+(F[0]*100-p0)*k;slider.quiet(u);
+      canvas.style.transform=k>0?'scale('+s.toFixed(4)+')':'';stage.style.setProperty('--pos',(ox+s*(u-ox)).toFixed(2)+'%')}
+    function end(keep){if(t0<0)return;var u=keep?slider.get():p0;t0=-1;exit=null;cur=0;canvas.style.transform='';canvas.style.willChange='';if(ZOOMING===me)ZOOMING=null;slider.quiet(u)}
+    function frame(now){raf=0;if(video.paused){end();return}raf=requestAnimationFrame(frame);
+      var dt=last?Math.min(100,now-last):0;last=now;
+      if(REDUCED.matches||NARROW.matches){end();return}
+      if(exit){var x=(now-exit.t)/300;if(x>=1)end();else apply(exit.k*(1-easeIO(x)));return}
+      if(t0<0){played+=dt;if(played<next||hover)return;if(ZOOMING){next=played+1500;return}
+        ZOOMING=me;t0=now;p0=slider.get();canvas.style.transformOrigin=ox.toFixed(2)+'% '+oy.toFixed(2)+'%';canvas.style.willChange='transform';return}
+      var e=now-t0;if(e>=IN+HOLD+OUT){end();next=played+GAP;return}
+      apply(e<IN?easeIO(e/IN):e<IN+HOLD?1:1-easeIO((e-IN-HOLD)/OUT))}
+    function touch(){end(true);next=Math.max(next,played+GAP)}
+    video.addEventListener('play',function(){last=0;if(!raf)raf=requestAnimationFrame(frame)});
+    video.addEventListener('pause',function(){end()});
+    stage.addEventListener('pointerdown',touch);grip.addEventListener('keydown',touch);grip.addEventListener('focus',touch);
+    stage.addEventListener('pointerenter',function(e){if(e.pointerType!=='mouse')return;hover=true;if(t0>=0&&!exit)exit={t:performance.now(),k:cur}});
+    stage.addEventListener('pointerleave',function(e){if(e.pointerType!=='mouse')return;hover=false;next=Math.max(next,played+6000)})})()}
   var meta=el('div',{class:'cap',html:host.getAttribute('data-cap')||''});
   if(hero){host.appendChild(stage);fitHero();if(window.ResizeObserver)new ResizeObserver(fitHero).observe(stage);else addEventListener('resize',fitHero);var hc=$('.hero-cap');if(hc&&!pb.parentNode)hc.insertBefore(pb,hc.firstChild)}
   else if(host.closest('.card')){var fr=el('div',{class:'frame'+(h>w?' p':'')});fr.appendChild(stage);host.appendChild(fr)}else host.appendChild(stage);if(!hero)host.appendChild(el('div',{class:'bar-ctl'},[pb,sb,meta]));
